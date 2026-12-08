@@ -51,7 +51,7 @@ class WeComIPGuard(_PluginBase):
     plugin_icon = (
         "https://raw.githubusercontent.com/workroom2008/MoviePilot-Plugins/main/icons/wecomipguard.png"
     )
-    plugin_version = "1.3.0"
+    plugin_version = "1.3.1"
     plugin_author = "workroom2008"
     author_url = "https://github.com/workroom2008"
     plugin_config_prefix = "wecomipguard_"
@@ -71,6 +71,11 @@ class WeComIPGuard(_PluginBase):
     # 企微管理页登录态特征：未登录时页面会包含该选择器对应节点
     _login_marker = "login_stage_title_text"
     _qr_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "QR.png")
+    # 登录失败退避：连续失败时的重试间隔（秒），按失败次数递增，封顶 1 小时。
+    # 无人扫码时不再 5 秒一重试，避免反复启动 Chromium 空转占用 CPU。
+    _login_backoff_seconds = [5, 300, 900, 1800, 3600]
+    # 连续登录失败达到该次数后，停止自动重试，等待手动扫码
+    _login_max_retries = 5
 
     def __init__(self):
         super().__init__()
@@ -98,6 +103,7 @@ class WeComIPGuard(_PluginBase):
         self._cookie_valid = False
         self._cookie_from_cloud: Any = ""
         self._pending_sync = False
+        self._login_fail_count = 0
         self._code = 0
         self._scheduler: Optional[BackgroundScheduler] = None
         self._cookiecloud = CookieCloudHelper()
@@ -196,6 +202,7 @@ class WeComIPGuard(_PluginBase):
         self._browser_timeout = 180
         self._cookie_valid = False
         self._pending_sync = False
+        self._login_fail_count = 0
         self._urls = []
         self._cookie_from_cloud = ""
         # 调度器交由 init_plugin/stop_service 管理，这里显式置空便于重复初始化
@@ -564,6 +571,9 @@ class WeComIPGuard(_PluginBase):
     def _set_cookie_valid(self, valid: bool):
         changed = self._cookie_valid != valid
         self._cookie_valid = valid
+        if valid:
+            # 登录态恢复后，失败计数清零，下一轮失效时重新退避
+            self._login_fail_count = 0
         if changed:
             self.__save_config()
 
@@ -803,6 +813,8 @@ class WeComIPGuard(_PluginBase):
                     job = self._scheduler.get_job("wwlogin")
                     if job:
                         self._scheduler.remove_job("wwlogin")
+                # 登录成功后恢复 Cookie 保活任务（失效期间可能已被移除）
+                self.create_keepalive_job()
                 if self._pending_sync and self._current_ip:
                     logger.info("登录成功后补同步待写入IP")
                     self._sync_with_page(page, notify=False)
@@ -889,36 +901,34 @@ class WeComIPGuard(_PluginBase):
                 return False
         return True
 
-    def create_login_job(self):
-        """安排一次登录任务。"""
+    def create_login_job(self, manual: bool = False):
+        """安排一次登录任务（按连续失败次数退避；达到上限后不再自动安排）。"""
         if not self._scheduler:
             return
+        if manual:
+            # 手动触发重新扫码，失败计数清零
+            self._login_fail_count = 0
+        elif self._login_fail_count >= self._login_max_retries:
+            logger.warning("登录连续失败已达上限，不再自动安排登录任务")
+            return
+        index = min(max(self._login_fail_count, 0), len(self._login_backoff_seconds) - 1)
+        delay_seconds = self._login_backoff_seconds[index]
         try:
             self._scheduler.add_job(
                 func=self.login,
                 trigger="date",
-                run_date=datetime.now(tz=pytz.timezone(settings.TZ)) + timedelta(seconds=5),
+                run_date=datetime.now(tz=pytz.timezone(settings.TZ)) + timedelta(seconds=delay_seconds),
                 name="登录企业微信",
                 id="wwlogin",
             )
-            logger.info("已安排企业微信登录任务")
+            logger.info(f"已安排企业微信登录任务，{delay_seconds} 秒后重试（连续失败 {self._login_fail_count} 次）")
         except Exception as err:
             logger.error(f"安排登录任务失败：{err}")
 
     def login_fail(self):
-        """登录失败后的通知与重试安排。"""
+        """登录失败后的通知与重试安排（带退避与次数上限）。"""
         self._set_cookie_valid(False)
-        if self._schedule_login:
-            if self._notify:
-                self.post_message(
-                    channel=NotificationChannel.Wechat,
-                    mtype=MessageType.Plugin,
-                    title="登录失败",
-                    text="已开启自动登录，稍后重试。",
-                    userid=self._qr_send_users,
-                )
-            self.create_login_job()
-        else:
+        if not self._schedule_login:
             if self._notify:
                 self.post_message(
                     channel=NotificationChannel.Wechat,
@@ -927,6 +937,30 @@ class WeComIPGuard(_PluginBase):
                     text="如需再次登录，请回复\n#登录企业微信",
                     userid=self._qr_send_users,
                 )
+            return
+        self._login_fail_count += 1
+        if self._login_fail_count >= self._login_max_retries:
+            logger.warning(
+                f"登录连续失败 {self._login_fail_count} 次，已暂停自动重试，等待手动扫码"
+            )
+            if self._notify:
+                self.post_message(
+                    channel=NotificationChannel.Wechat,
+                    mtype=MessageType.Plugin,
+                    title="登录失败多次已暂停自动重试",
+                    text="连续登录失败多次，已暂停自动重试，避免空转占用 CPU。\n请回复 #登录企业微信 手动重新扫码。",
+                    userid=self._qr_send_users,
+                )
+            return
+        if self._notify:
+            self.post_message(
+                channel=NotificationChannel.Wechat,
+                mtype=MessageType.Plugin,
+                title="登录失败",
+                text="已开启自动登录，稍后重试。",
+                userid=self._qr_send_users,
+            )
+        self.create_login_job()
 
     # ------------------------------------------------------------------ 调度任务
     def create_keepalive_job(self):
@@ -988,7 +1022,7 @@ class WeComIPGuard(_PluginBase):
                         userid=self._qr_send_users,
                     )
                 return
-            self.create_login_job()
+            self.create_login_job(manual=True)
 
     @staticmethod
     def _event_channel(event: Event):
