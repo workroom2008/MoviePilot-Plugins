@@ -39,6 +39,7 @@ def _make_plugin() -> WeComIPGuard:
     plugin._cookie_valid = False
     plugin._pending_sync = False
     plugin._login_fail_count = 0
+    plugin._cookie_invalid_notified = False
     plugin._urls = []
     plugin._cookie_from_cloud = ""
     plugin._scheduler = None
@@ -61,7 +62,7 @@ class TestPluginMetadata:
     def test_metadata(self):
         plugin = _make_plugin()
         assert plugin.plugin_name == "企业微信可信IP助手"
-        assert plugin.plugin_version == "1.3.1"
+        assert plugin.plugin_version == "1.3.2"
         assert plugin.plugin_config_prefix == "wecomipguard_"
         assert plugin.plugin_author == "workroom2008"
         assert plugin.auth_level == 1

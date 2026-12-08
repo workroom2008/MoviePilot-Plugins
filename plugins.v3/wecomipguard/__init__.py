@@ -51,7 +51,7 @@ class WeComIPGuard(_PluginBase):
     plugin_icon = (
         "https://raw.githubusercontent.com/workroom2008/MoviePilot-Plugins/main/icons/wecomipguard.png"
     )
-    plugin_version = "1.3.1"
+    plugin_version = "1.3.2"
     plugin_author = "workroom2008"
     author_url = "https://github.com/workroom2008"
     plugin_config_prefix = "wecomipguard_"
@@ -104,6 +104,7 @@ class WeComIPGuard(_PluginBase):
         self._cookie_from_cloud: Any = ""
         self._pending_sync = False
         self._login_fail_count = 0
+        self._cookie_invalid_notified = False
         self._code = 0
         self._scheduler: Optional[BackgroundScheduler] = None
         self._cookiecloud = CookieCloudHelper()
@@ -203,6 +204,7 @@ class WeComIPGuard(_PluginBase):
         self._cookie_valid = False
         self._pending_sync = False
         self._login_fail_count = 0
+        self._cookie_invalid_notified = False
         self._urls = []
         self._cookie_from_cloud = ""
         # 调度器交由 init_plugin/stop_service 管理，这里显式置空便于重复初始化
@@ -572,13 +574,28 @@ class WeComIPGuard(_PluginBase):
         changed = self._cookie_valid != valid
         self._cookie_valid = valid
         if valid:
-            # 登录态恢复后，失败计数清零，下一轮失效时重新退避
+            # 登录态恢复后，失败计数与失效提醒都清零，下一轮失效时重新通知
             self._login_fail_count = 0
+            self._cookie_invalid_notified = False
         if changed:
             self.__save_config()
 
     def _handle_cookie_invalid(self):
         """cookie 失效后的调度处理：自动登录或退回手动。"""
+        # session 刚过期就立刻通知一次（每轮失效只发一次），不用等登录失败重试
+        if self._notify and not self._cookie_invalid_notified:
+            self._cookie_invalid_notified = True
+            if self._schedule_login:
+                text = "企业微信登录已过期，正在自动重新登录，请留意二维码并扫码。"
+            else:
+                text = "企业微信登录已过期，请回复 #登录企业微信 重新扫码。"
+            self.post_message(
+                channel=NotificationChannel.Wechat,
+                mtype=MessageType.Plugin,
+                title="企业微信登录已过期",
+                text=text,
+                userid=self._qr_send_users,
+            )
         if self._schedule_login:
             if self._scheduler:
                 job = self._scheduler.get_job("keepalive_cookie")
