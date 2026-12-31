@@ -549,6 +549,15 @@ class WeComIPGuard(_PluginBase):
                     self._sync_with_page(page, notify=False)
             except Exception as err:
                 logger.error(f"浏览器保活失败：{err}")
+            finally:
+                # 必须关闭浏览器：否则每个保活周期都会泄漏一个 Chromium 实例，
+                # 占满 cloakbrowser 的浏览器名额池，导致后续登录全部报
+                # “等待浏览器名额超时，已有实例仍被占用”而进入死循环。
+                if browser:
+                    try:
+                        browser.close()
+                    except Exception as err:
+                        logger.warning(f"关闭保活浏览器失败：{err}")
 
         self._run_browser_op(_do)
 
