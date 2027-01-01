@@ -15,6 +15,7 @@
 import os
 import re
 import time
+import threading
 import ipaddress
 from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional, Tuple
@@ -39,6 +40,10 @@ except Exception as err:  # pragma: no cover - 取决于运行时镜像
     cloak_launch = None
     _cloak_import_error = err
 
+# 同一进程内只允许一个浏览器操作在跑：登录、保活复核、IP 同步共用宿主的浏览器并发名额
+# （CLOAKBROWSER_MAX_CONCURRENCY），互抢会全部卡到「等待浏览器名额超时」。
+_browser_op_lock = threading.Lock()
+
 
 class WeComIPGuard(_PluginBase):
     # ---- 插件元数据 ----
@@ -51,7 +56,7 @@ class WeComIPGuard(_PluginBase):
     plugin_icon = (
         "https://raw.githubusercontent.com/workroom2008/MoviePilot-Plugins/main/icons/wecomipguard.png"
     )
-    plugin_version = "1.3.2"
+    plugin_version = "1.3.3"
     plugin_author = "workroom2008"
     author_url = "https://github.com/workroom2008"
     plugin_config_prefix = "wecomipguard_"
@@ -295,6 +300,27 @@ class WeComIPGuard(_PluginBase):
             return str(addr)
         return None
 
+    @staticmethod
+    def _parse_ipv4_all(text: str) -> List[str]:
+        """从文本中提取全部合法公网 IPv4，用于可信 IP 列表的包含校验。"""
+        result: List[str] = []
+        if not text:
+            return result
+        for match in WeComIPGuard._ipv4_pattern.finditer(text):
+            candidate = match.group(1)
+            try:
+                addr = ipaddress.IPv4Address(candidate)
+            except ipaddress.AddressValueError:
+                continue
+            if addr.is_private or addr.is_loopback or addr.is_link_local:
+                continue
+            if addr.is_multicast or addr.is_reserved or addr.is_unspecified:
+                continue
+            value = str(addr)
+            if value not in result:
+                result.append(value)
+        return result
+
     def fetch_public_ip(self) -> Optional[str]:
         """依次尝试各 IP 源，返回第一个有效 IPv4。"""
         for url in self._ip_sources:
@@ -532,6 +558,9 @@ class WeComIPGuard(_PluginBase):
             try:
                 browser = self._launch_browser()
                 context = browser.new_context()
+                # 复核必须带上已保存的 cookie：否则每次都会落到登录页，
+                # 把刚登录成功的 cookie 误判为失效，进而反复触发重新登录。
+                self._apply_cookies(context)
                 page = context.new_page()
                 page.goto(self._urls[0], wait_until="domcontentloaded", timeout=60000)
                 time.sleep(2)
@@ -697,13 +726,14 @@ class WeComIPGuard(_PluginBase):
                 time.sleep(1)
 
                 # 回读校验，避免静默失败
-                after = self._readback_ip(page, url)
-                ok = after == target
+                after_ips = self._readback_ip(page, url)
+                ok = target in after_ips
+                after_text = ";".join(after_ips) if after_ips else "读取失败"
                 detail.append(
-                    f"应用{index}: {before or '空'} -> {after or '读取失败'} "
+                    f"应用{index}: {before or '空'} -> {after_text} "
                     f"({'成功' if ok else '校验不一致'})"
                 )
-                logger.info(f"第{index}个应用可信IP写入：{before} -> {after}")
+                logger.info(f"第{index}个应用可信IP写入：{before} -> {after_text}")
         except Exception as err:
             self._sync_result = f"同步失败：{err}"
             self._sync_detail = detail
@@ -727,8 +757,8 @@ class WeComIPGuard(_PluginBase):
                 userid=self._qr_send_users,
             )
 
-    def _readback_ip(self, page, url: str) -> Optional[str]:
-        """重新打开配置弹窗，读回已保存的可信 IP。"""
+    def _readback_ip(self, page, url: str) -> List[str]:
+        """重新打开配置弹窗，读回已保存的全部可信 IP（按出现顺序）。"""
         try:
             page.goto(url, wait_until="domcontentloaded", timeout=60000)
             page.wait_for_selector(
@@ -741,10 +771,10 @@ class WeComIPGuard(_PluginBase):
                 page.locator(".js_ipConfig_confirmBtn").first.click()
             except Exception:
                 pass
-            return self._parse_ipv4(value)
+            return self._parse_ipv4_all(value)
         except Exception as err:
             logger.warning(f"回读可信IP失败：{err}")
-            return None
+            return []
 
     # ------------------------------------------------------------------ 浏览器
     def _launch_browser(self):
@@ -758,26 +788,41 @@ class WeComIPGuard(_PluginBase):
 
         Playwright 同步 API 与 MoviePilot 的 asyncio 事件循环冲突，
         因此有运行中的事件循环时必须丢到线程池里跑。
+
+        同一时刻只允许一个浏览器操作：登录等扫码、保活复核、IP 同步都占用宿主的
+        浏览器并发名额，互抢会一起卡死在「等待浏览器名额超时」。占用中时本轮直接跳过，
+        交给下一轮调度，避免阻塞调度线程。
         """
         import asyncio
         from concurrent.futures import ThreadPoolExecutor
 
-        try:
-            asyncio.get_running_loop()
-        except RuntimeError:
-            return operation()
+        if not _browser_op_lock.acquire(blocking=False):
+            logger.warning("已有浏览器操作在进行，跳过本轮浏览器任务")
+            return None
 
-        with ThreadPoolExecutor(max_workers=1) as pool:
-            future = pool.submit(operation)
+        try:
             try:
-                return future.result(timeout=self._browser_timeout)
-            except Exception as err:
-                logger.error(f"浏览器操作超时或异常：{err}")
-                return None
+                asyncio.get_running_loop()
+            except RuntimeError:
+                return operation()
+
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                future = pool.submit(operation)
+                try:
+                    return future.result(timeout=self._browser_timeout)
+                except Exception as err:
+                    logger.error(f"浏览器操作超时或异常：{err}")
+                    return None
+        finally:
+            _browser_op_lock.release()
 
     # ------------------------------------------------------------------ 登录
     def login(self):
         """扫码登录企业微信，成功后保存 cookie。"""
+        if _browser_op_lock.locked():
+            logger.info("浏览器正忙（其它操作进行中），登录任务稍后重试")
+            self.create_login_job()
+            return
         logger.info("开始登录企业微信")
         if self._notify:
             self.post_message(
@@ -931,12 +976,16 @@ class WeComIPGuard(_PluginBase):
         index = min(max(self._login_fail_count, 0), len(self._login_backoff_seconds) - 1)
         delay_seconds = self._login_backoff_seconds[index]
         try:
+            if self._scheduler.get_job("wwlogin"):
+                logger.info("已有待执行的企业微信登录任务，跳过重复安排")
+                return
             self._scheduler.add_job(
                 func=self.login,
                 trigger="date",
                 run_date=datetime.now(tz=pytz.timezone(settings.TZ)) + timedelta(seconds=delay_seconds),
                 name="登录企业微信",
                 id="wwlogin",
+                replace_existing=True,
             )
             logger.info(f"已安排企业微信登录任务，{delay_seconds} 秒后重试（连续失败 {self._login_fail_count} 次）")
         except Exception as err:
