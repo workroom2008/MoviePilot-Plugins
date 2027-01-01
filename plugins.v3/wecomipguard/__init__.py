@@ -56,7 +56,7 @@ class WeComIPGuard(_PluginBase):
     plugin_icon = (
         "https://raw.githubusercontent.com/workroom2008/MoviePilot-Plugins/main/icons/wecomipguard.png"
     )
-    plugin_version = "1.3.2"
+    plugin_version = "1.3.3"
     plugin_author = "workroom2008"
     author_url = "https://github.com/workroom2008"
     plugin_config_prefix = "wecomipguard_"
